@@ -1,5 +1,9 @@
 import React, { useEffect, useRef, useState } from "react";
 import { onAuthStateChanged } from "firebase/auth";
+import { Capacitor } from "@capacitor/core";
+import { App as CapApp } from "@capacitor/app";
+import { SplashScreen } from "@capacitor/splash-screen";
+import { StatusBar, Style } from "@capacitor/status-bar";
 import { LogOut, Moon, Sun } from "lucide-react";
 import {
   auth,
@@ -97,7 +101,7 @@ export default function App() {
     setTimeout(() => setToastMessage(null), duration);
   };
 
-  // Apply light/dark theme class to root element
+  // Apply light/dark theme class to root element and native StatusBar
   useEffect(() => {
     const root = document.documentElement;
     if (theme === "dark") {
@@ -106,7 +110,36 @@ export default function App() {
       root.classList.remove("dark");
     }
     localStorage.setItem("clutch_theme", theme);
+
+    if (Capacitor.isNativePlatform()) {
+      StatusBar.setStyle({
+        style: theme === "dark" ? Style.Dark : Style.Light,
+      }).catch(() => {});
+      StatusBar.setBackgroundColor({
+        color: theme === "dark" ? "#0f172a" : "#ffffff",
+      }).catch(() => {});
+    }
   }, [theme]);
+
+  // Native Android lifecycle: hide splash screen & handle hardware back button
+  useEffect(() => {
+    if (!Capacitor.isNativePlatform()) return;
+    SplashScreen.hide().catch(() => {});
+
+    const backListener = CapApp.addListener("backButton", () => {
+      setActiveTab((current) => {
+        if (current !== "home") {
+          return "home";
+        }
+        CapApp.exitApp();
+        return current;
+      });
+    });
+
+    return () => {
+      backListener.then((handle) => handle.remove()).catch(() => {});
+    };
+  }, []);
 
   const toggleTheme = () => {
     setTheme((prev) => (prev === "dark" ? "light" : "dark"));

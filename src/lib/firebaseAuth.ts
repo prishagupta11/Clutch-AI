@@ -2,6 +2,7 @@ import { initializeApp } from "firebase/app";
 import {
   getAuth,
   signInWithPopup,
+  signInWithCredential,
   GoogleAuthProvider,
   User,
   signOut,
@@ -9,12 +10,31 @@ import {
   createUserWithEmailAndPassword,
   updateProfile,
 } from "firebase/auth";
+import { Capacitor } from "@capacitor/core";
+import { SocialLogin } from "@capgo/capacitor-social-login";
 import firebaseConfig from "../../firebase-applet-config.json";
 
 const app = initializeApp(firebaseConfig);
 export const auth = getAuth(app);
 
 export const CALENDAR_SCOPE = "https://www.googleapis.com/auth/calendar.events";
+
+const WEB_CLIENT_ID =
+  (import.meta as any).env?.VITE_GOOGLE_WEB_CLIENT_ID ||
+  "926875129160-456odeumut7fgh3pd46pqof5jb2269p4.apps.googleusercontent.com";
+
+let nativeSocialInitialized = false;
+
+async function ensureNativeSocialInitialized() {
+  if (nativeSocialInitialized) return;
+  await SocialLogin.initialize({
+    google: {
+      webClientId: WEB_CLIENT_ID,
+      mode: "online",
+    },
+  });
+  nativeSocialInitialized = true;
+}
 
 function createGoogleProvider(forceConsent = false): GoogleAuthProvider {
   const provider = new GoogleAuthProvider();
@@ -57,6 +77,27 @@ export function mapAuthError(error: any): string {
 export const googleSignIn = async (
   forceConsent = false
 ): Promise<{ user: User; token: string | undefined }> => {
+  if (Capacitor.isNativePlatform()) {
+    await ensureNativeSocialInitialized();
+    const res = await SocialLogin.login({
+      provider: "google",
+      options: {
+        scopes: ["email", "profile", CALENDAR_SCOPE],
+        forceRefreshToken: forceConsent,
+      },
+    });
+    const payload: any = res.result;
+    const idToken: string | undefined = payload?.idToken || undefined;
+    const accessToken: string | undefined = payload?.accessToken?.token || undefined;
+
+    if (!idToken) {
+      throw new Error("Native Google sign-in did not return an ID token.");
+    }
+    const credential = GoogleAuthProvider.credential(idToken, accessToken);
+    const firebaseResult = await signInWithCredential(auth, credential);
+    return { user: firebaseResult.user, token: accessToken };
+  }
+
   const provider = createGoogleProvider(forceConsent);
   const result = await signInWithPopup(auth, provider);
   const credential = GoogleAuthProvider.credentialFromResult(result);
@@ -91,5 +132,13 @@ export const emailRegister = async (
 };
 
 export const googleSignOut = async (): Promise<void> => {
+  if (Capacitor.isNativePlatform()) {
+    try {
+      await ensureNativeSocialInitialized();
+      await SocialLogin.logout({ provider: "google" });
+    } catch {
+      // Ignore if not signed in natively
+    }
+  }
   await signOut(auth);
 };
