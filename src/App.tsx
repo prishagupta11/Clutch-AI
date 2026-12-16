@@ -1,44 +1,33 @@
 
 import React, { useState, useEffect, useRef } from "react";
 import { onAuthStateChanged } from "firebase/auth";
-import { auth, googleSignIn, googleSignOut, googleSignInWithIdToken } from "./lib/firebaseAuth";
+import {
+  auth,
+  googleSignIn,
+  reconnectGoogleCalendar,
+  emailSignIn,
+  emailRegister,
+  googleSignOut,
+  mapAuthError,
+} from "./lib/firebaseAuth";
 import {
   Terminal,
-  Code2,
-  FileCode,
-  Folder,
-  Play,
   Check,
-  CheckCircle2,
-  Circle,
   Trash2,
   Plus,
-  Search,
-  Copy,
   Calendar,
   Smartphone,
   Sparkles,
-  Cpu,
-  Layers,
   Download,
-  ShieldCheck,
-  UserCheck,
   LogOut,
   Clock,
   ArrowRight,
   ArrowLeft,
   Settings,
-  User,
-  Phone,
-  Mail,
-  Volume2,
   ListTodo,
   PlusCircle,
-  HelpCircle,
   X,
-  FileText
 } from "lucide-react";
-import { DART_FILES } from "./dart_code";
 import ReactMarkdown from "react-markdown";
 
 interface Task {
@@ -49,6 +38,7 @@ interface Task {
   createdAt: string;
   dueDate: string;
   dueTime: string;
+  googleEventId?: string;
 }
 
 interface ChatMessage {
@@ -79,17 +69,36 @@ const AVATARS = [
   "https://images.unsplash.com/photo-1500648767791-00dcc994a43e?w=150&auto=format&fit=crop&q=80"
 ];
 
-export default function App() {
-  const [activeFile, setActiveFile] = useState<string>("lib/main.dart");
-  const [searchQuery, setSearchQuery] = useState<string>("");
-  const [fileContents, setFileContents] = useState<{ [key: string]: string }>(DART_FILES);
-  const [isEditing, setIsEditing] = useState<boolean>(false);
-  const [editBuffer, setEditBuffer] = useState<string>("");
-  const [copiedStatus, setCopiedStatus] = useState<boolean>(false);
+const formatLocalDate = (date: Date): string => {
+  const y = date.getFullYear();
+  const m = String(date.getMonth() + 1).padStart(2, "0");
+  const d = String(date.getDate()).padStart(2, "0");
+  return `${y}-${m}-${d}`;
+};
 
+const parseLocalDate = (dateStr: string): Date => {
+  const [y, m, d] = dateStr.split("-").map(Number);
+  if (!y || !m || !d) return new Date();
+  return new Date(y, m - 1, d);
+};
+
+const parseTimeToMinutes = (timeStr?: string): number => {
+  if (!timeStr) return 0;
+  const clean = timeStr.trim().toUpperCase();
+  const isPM = clean.includes("PM");
+  const isAM = clean.includes("AM");
+  const [hStr, mStr] = clean.replace("AM", "").replace("PM", "").trim().split(":");
+  let h = parseInt(hStr, 10) || 0;
+  const m = parseInt(mStr, 10) || 0;
+  if (isPM && h < 12) h += 12;
+  if (isAM && h === 12) h = 0;
+  return h * 60 + m;
+};
+
+export default function App() {
   const [currentTime, setCurrentTime] = useState<string>("10:00 AM");
   const [isAuthenticated, setIsAuthenticated] = useState<boolean>(false);
-  const [currentUserEmail, setCurrentUserEmail] = useState<string>("canvascoreco@gmail.com");
+  const [currentUserEmail, setCurrentUserEmail] = useState<string>("");
 
   const [loginStep, setLoginStep] = useState<"email" | "password" | "register" | "onboarding" | "loading">("email");
   const [loginEmail, setLoginEmail] = useState<string>("");
@@ -134,7 +143,7 @@ const [onboardAge, setOnboardAge] = useState<string>("");
   const [awaitingDeadlineTask, setAwaitingDeadlineTask] = useState<string | null>(null);
   const chatScrollRef = useRef<HTMLDivElement>(null);
 
-  const [selectedCalDate, setSelectedCalDate] = useState<string>(new Date().toISOString().split("T")[0]);
+  const [selectedCalDate, setSelectedCalDate] = useState<string>(() => formatLocalDate(new Date()));
   const [calendarMonth, setCalendarMonth] = useState<number>(new Date().getMonth());
   const [calendarYear, setCalendarYear] = useState<number>(new Date().getFullYear());
   const [timetableTaskName, setTimetableTaskName] = useState<string>("");
@@ -148,6 +157,11 @@ const [onboardAge, setOnboardAge] = useState<string>("");
   const [homeTaskTime, setHomeTaskTime] = useState<string>("02:00 PM");
 
   const [saveToast, setSaveToast] = useState<string | null>(null);
+  const [calendarNeedsReconnect, setCalendarNeedsReconnect] = useState<boolean>(false);
+  const loadedUserRef = useRef<string | null>(null);
+  const [deferredInstallPrompt, setDeferredInstallPrompt] = useState<any>(null);
+  const [isStandaloneApp, setIsStandaloneApp] = useState<boolean>(false);
+  const [showInstallModal, setShowInstallModal] = useState<boolean>(false);
 
  useEffect(() => {
     const unsubscribe = onAuthStateChanged(auth, (user) => {
@@ -185,38 +199,44 @@ const [onboardAge, setOnboardAge] = useState<string>("");
     });
     return () => unsubscribe();
   }, []);
+
   useEffect(() => {
-    if (loginStep === "email") {
-      const timer = setTimeout(() => {
-        if (typeof window !== "undefined" && (window as any).google?.accounts?.id) {
-          const container = document.getElementById("gsi-button-container");
-          if (container) {
-            const clientId = (import.meta as any).env.VITE_GOOGLE_CLIENT_ID || "926875129160-456odeumut7fgh3pd46pqof5jb2269p4.apps.googleusercontent.com";
-            try {
-              (window as any).google.accounts.id.initialize({
-                client_id: clientId,
-                callback: (response: any) => {
-                  if (response.credential) {
-                    handleGsiLogin(response.credential);
-                  }
-                },
-              });
-              (window as any).google.accounts.id.renderButton(container, {
-                theme: "filled_blue",
-                size: "large",
-                width: 270,
-                shape: "rectangular",
-                text: "signin_with"
-              });
-            } catch (err) {
-              console.error("Google Identity Services render error:", err);
-            }
-          }
-        }
-      }, 500);
-      return () => clearTimeout(timer);
+    const standalone =
+      window.matchMedia?.("(display-mode: standalone)").matches ||
+      (window.navigator as any).standalone === true;
+    setIsStandaloneApp(Boolean(standalone));
+
+    const handleBeforeInstallPrompt = (e: Event) => {
+      e.preventDefault();
+      setDeferredInstallPrompt(e);
+    };
+    const handleAppInstalled = () => {
+      setDeferredInstallPrompt(null);
+      setIsStandaloneApp(true);
+      setShowInstallModal(false);
+      setSaveToast("Clutch AI installed on your device!");
+      setTimeout(() => setSaveToast(null), 3500);
+    };
+
+    window.addEventListener("beforeinstallprompt", handleBeforeInstallPrompt);
+    window.addEventListener("appinstalled", handleAppInstalled);
+    return () => {
+      window.removeEventListener("beforeinstallprompt", handleBeforeInstallPrompt);
+      window.removeEventListener("appinstalled", handleAppInstalled);
+    };
+  }, []);
+
+  const handleInstallMobileApp = async () => {
+    if (deferredInstallPrompt) {
+      deferredInstallPrompt.prompt();
+      const choiceResult = await deferredInstallPrompt.userChoice;
+      if (choiceResult?.outcome === "accepted") {
+        setDeferredInstallPrompt(null);
+      }
+      return;
     }
-  }, [loginStep]);
+    setShowInstallModal(true);
+  };
 
   useEffect(() => {
     if (isAuthenticated && currentUserEmail) {
@@ -262,39 +282,40 @@ I can assist in solving coding or college tasks. Just describe what you need to 
         setActiveSessionId(firstSessionId);
         setChatMessages(sessionsData[firstSessionId] || []);
       }
+
+      loadedUserRef.current = currentUserEmail;
+    } else {
+      loadedUserRef.current = null;
     }
   }, [isAuthenticated, currentUserEmail]);
 
   useEffect(() => {
-    if (isAuthenticated && currentUserEmail) {
+    if (isAuthenticated && currentUserEmail && loadedUserRef.current === currentUserEmail) {
       localStorage.setItem(`clutch_tasks_${currentUserEmail}`, JSON.stringify(tasks));
     }
   }, [tasks, isAuthenticated, currentUserEmail]);
 
   useEffect(() => {
-    if (isAuthenticated && currentUserEmail) {
+    if (isAuthenticated && currentUserEmail && loadedUserRef.current === currentUserEmail) {
       localStorage.setItem(`clutch_chat_sessions_${currentUserEmail}`, JSON.stringify(chatSessions));
     }
   }, [chatSessions, isAuthenticated, currentUserEmail]);
 
   useEffect(() => {
-    if (isAuthenticated && currentUserEmail) {
+    if (isAuthenticated && currentUserEmail && loadedUserRef.current === currentUserEmail) {
       localStorage.setItem(`clutch_profile_${currentUserEmail}`, JSON.stringify(userProfile));
     }
   }, [userProfile, isAuthenticated, currentUserEmail]);
 
-  // Sync activeTopic to activeSessionId when topic changes
+  // Keep chatMessages and activeTopic label synced with activeSessionId
   useEffect(() => {
-    if (activeTopic) {
-      const sessionIndex = parseInt(activeTopic.replace("Topic #", "")) - 1;
-      const sessionIds = Object.keys(chatSessions);
-      if (sessionIndex >= 0 && sessionIndex < sessionIds.length) {
-        const chosenId = sessionIds[sessionIndex];
-        setActiveSessionId(chosenId);
-        setChatMessages(chatSessions[chosenId] || []);
-      }
+    const sessionIds = Object.keys(chatSessions);
+    const idx = sessionIds.indexOf(activeSessionId);
+    if (idx >= 0) {
+      setActiveTopic(`Topic #${idx + 1}`);
+      setChatMessages(chatSessions[activeSessionId] || []);
     }
-  }, [activeTopic]);
+  }, [activeSessionId, chatSessions]);
 
   // Helper to format first 4-5 words for dynamic session title
   const formatSessionTitle = (text: string): string => {
@@ -322,41 +343,6 @@ I can assist in solving coding or college tasks. Just describe what you need to 
     }
   }, [chatMessages, isGeneratingAI]);
 
-  const handleCopyCode = () => {
-    navigator.clipboard.writeText(fileContents[activeFile]);
-    setCopiedStatus(true);
-    setTimeout(() => setCopiedStatus(false), 2000);
-  };
-
-  const handleStartEdit = () => {
-    setEditBuffer(fileContents[activeFile]);
-    setIsEditing(true);
-  };
-
-  const handleSaveEdit = () => {
-    setFileContents({
-      ...fileContents,
-      [activeFile]: editBuffer
-    });
-    setIsEditing(false);
-  };
-
-  const handleDownloadFile = (fileName: string, content: string) => {
-    const element = document.createElement("a");
-    const file = new Blob([content], { type: "text/plain" });
-    element.href = URL.createObjectURL(file);
-    element.download = fileName.split("/").pop() || "file.dart";
-    document.body.appendChild(element);
-    element.click();
-    document.body.removeChild(element);
-  };
-
-  const handleDownloadAll = () => {
-    Object.keys(fileContents).forEach((fileName) => {
-      handleDownloadFile(fileName, fileContents[fileName]);
-    });
-  };
-
   const handleEmailNext = (e: React.FormEvent) => {
     e.preventDefault();
     setLoginError(null);
@@ -377,8 +363,13 @@ I can assist in solving coding or college tasks. Just describe what you need to 
     const storedProfile = localStorage.getItem(`clutch_profile_${email}`);
     
     if (storedProfile) {
-      // User exists, log them inside cleanly
+      // User exists, refresh access token if a fresh one was issued
       const profile = JSON.parse(storedProfile);
+      if (token) {
+        profile.accessToken = token;
+        localStorage.setItem(`clutch_profile_${email}`, JSON.stringify(profile));
+        localStorage.setItem(`clutch_google_token_${email}`, token);
+      }
       setUserProfile(profile);
       setCurrentUserEmail(email);
       setIsAuthenticated(true);
@@ -428,26 +419,11 @@ const handleOnboardingSubmit = (e: React.FormEvent) => {
 
     setCurrentUserEmail(email);
     setLoginStep("email");
-    setOnboardAge("");   // Clear onboarding state values
-    setOnboardPhone(""); // Clear onboarding state values
+    setOnboardAge("");
+    setOnboardPhone("");
     setLoginError(null);
     setIsAuthenticated(true);
     setActiveTab("home");
-  };
-  
-  const handleGsiLogin = async (idToken: string) => {
-    setLoginStep("loading");
-    setLoginError(null);
-    try {
-      const result = await googleSignInWithIdToken(idToken);
-      if (result) {
-        handleGoogleSuccess(result.user, result.token);
-      }
-    } catch (err: any) {
-      console.error(err);
-      setLoginError(err.message || "Sign in with Google Identity Services failed.");
-      setLoginStep("email");
-    }
   };
 
   const triggerRealGoogleLogin = async () => {
@@ -456,16 +432,41 @@ const handleOnboardingSubmit = (e: React.FormEvent) => {
     try {
       const result = await googleSignIn();
       if (result) {
+        if (!result.token) {
+          setCalendarNeedsReconnect(true);
+        } else {
+          setCalendarNeedsReconnect(false);
+        }
         handleGoogleSuccess(result.user, result.token);
       }
     } catch (err: any) {
       console.error(err);
-      setLoginError(err.message || "Sign in failed or cancelled. Please try again.");
+      setLoginError(mapAuthError(err));
       setLoginStep("email");
     }
   };
 
-  const handlePasswordNext = (e: React.FormEvent) => {
+  const handleReconnectCalendar = async () => {
+    try {
+      const result = await reconnectGoogleCalendar();
+      if (result.token) {
+        const email = result.user.email || currentUserEmail;
+        localStorage.setItem(`clutch_google_token_${email}`, result.token);
+        setUserProfile((prev) => ({ ...prev, accessToken: result.token }));
+        setCalendarNeedsReconnect(false);
+        setSaveToast("Google Calendar reconnected!");
+        setTimeout(() => setSaveToast(null), 3500);
+      } else {
+        setSaveToast("Calendar permission was not granted. Please try again.");
+        setTimeout(() => setSaveToast(null), 4000);
+      }
+    } catch (err: any) {
+      setSaveToast(mapAuthError(err));
+      setTimeout(() => setSaveToast(null), 4000);
+    }
+  };
+
+  const handlePasswordNext = async (e: React.FormEvent) => {
     e.preventDefault();
     setLoginError(null);
     if (!loginPassword) {
@@ -473,50 +474,43 @@ const handleOnboardingSubmit = (e: React.FormEvent) => {
       return;
     }
     const emailKey = loginEmail.toLowerCase().trim();
-    const storedUsers = localStorage.getItem("clutch_custom_users");
-    const customUsers = storedUsers ? JSON.parse(storedUsers) : {};
-    const userAccount = customUsers[emailKey];
-    if (userAccount) {
-      if (userAccount.password === loginPassword) {
-        setLoginStep("loading");
-        setTimeout(() => {
-          setCurrentUserEmail(emailKey);
-          const storedProfile = localStorage.getItem(`clutch_profile_${emailKey}`);
-          if (storedProfile) {
-            setUserProfile(JSON.parse(storedProfile));
-          } else {
-            const prof: UserProfile = {
-              displayName: userAccount.username || emailKey.split("@")[0],
-              email: emailKey,
-              phone: "",
-              avatar: AVATARS[0],
-              aiTone: "Professional & Encouraging",
-              aiInstructions: "",
-              age: userAccount.age,
-              username: userAccount.username
-            };
-            setUserProfile(prof);
-            localStorage.setItem(`clutch_profile_${emailKey}`, JSON.stringify(prof));
-          }
-          setIsAuthenticated(true);
-          setLoginStep("email");
-          setLoginPassword("");
-          setLoginError(null);
-          setActiveTab("home");
-        }, 1500);
+    setLoginStep("loading");
+    try {
+      const user = await emailSignIn(emailKey, loginPassword);
+      const resolvedEmail = (user.email || emailKey).toLowerCase();
+      setCurrentUserEmail(resolvedEmail);
+      const storedProfile = localStorage.getItem(`clutch_profile_${resolvedEmail}`);
+      if (storedProfile) {
+        setUserProfile(JSON.parse(storedProfile));
       } else {
-        setLoginError("Incorrect password. Please try again.");
+        const prof: UserProfile = {
+          displayName: user.displayName || resolvedEmail.split("@")[0],
+          email: resolvedEmail,
+          phone: "",
+          avatar: AVATARS[0],
+          aiTone: "Professional & Encouraging",
+          aiInstructions: "",
+          username: resolvedEmail.split("@")[0],
+        };
+        setUserProfile(prof);
+        localStorage.setItem(`clutch_profile_${resolvedEmail}`, JSON.stringify(prof));
       }
-    } else {
-      setLoginError("No local Clutch AI account found for this email. Click 'Create account' to register or use real Google popup.");
+      setIsAuthenticated(true);
+      setLoginStep("email");
+      setLoginPassword("");
+      setLoginError(null);
+      setActiveTab("home");
+    } catch (err: any) {
+      setLoginError(mapAuthError(err));
+      setLoginStep("password");
     }
   };
 
-  const handleRegisterSubmit = (e: React.FormEvent) => {
+  const handleRegisterSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setLoginError(null);
     if (!regUsername.trim()) {
-      setLoginError("Please choose a username");
+      setLoginError("Please choose your full name");
       return;
     }
     if (!regAge.trim() || isNaN(Number(regAge)) || Number(regAge) <= 0) {
@@ -531,28 +525,22 @@ const handleOnboardingSubmit = (e: React.FormEvent) => {
       setLoginError("Password must be at least 6 characters");
       return;
     }
+
     const emailKey = regEmail.toLowerCase().trim();
-    const storedUsers = localStorage.getItem("clutch_custom_users");
-    const customUsers = storedUsers ? JSON.parse(storedUsers) : {};
-    customUsers[emailKey] = {
-      username: regUsername.trim(),
-      age: Number(regAge),
-      password: regPassword
-    };
-    localStorage.setItem("clutch_custom_users", JSON.stringify(customUsers));
-    const customProfile: UserProfile = {
-      displayName: regUsername.trim(),
-      email: emailKey,
-      phone: "",
-      avatar: AVATARS[0],
-      aiTone: "Professional & Encouraging",
-      aiInstructions: "",
-      age: Number(regAge),
-      username: regUsername.trim()
-    };
-    localStorage.setItem(`clutch_profile_${emailKey}`, JSON.stringify(customProfile));
     setLoginStep("loading");
-    setTimeout(() => {
+    try {
+      await emailRegister(emailKey, regPassword, regUsername.trim());
+      const customProfile: UserProfile = {
+        displayName: regUsername.trim(),
+        email: emailKey,
+        phone: "",
+        avatar: AVATARS[0],
+        aiTone: "Professional & Encouraging",
+        aiInstructions: "",
+        age: Number(regAge),
+        username: regUsername.trim(),
+      };
+      localStorage.setItem(`clutch_profile_${emailKey}`, JSON.stringify(customProfile));
       setCurrentUserEmail(emailKey);
       setUserProfile(customProfile);
       setIsAuthenticated(true);
@@ -563,7 +551,10 @@ const handleOnboardingSubmit = (e: React.FormEvent) => {
       setRegPassword("");
       setLoginError(null);
       setActiveTab("home");
-    }, 1500);
+    } catch (err: any) {
+      setLoginError(mapAuthError(err));
+      setLoginStep("register");
+    }
   };
 
   const handleSignOut = async () => {
@@ -572,7 +563,9 @@ const handleOnboardingSubmit = (e: React.FormEvent) => {
     } catch (e) {
       console.error("Firebase logout error:", e);
     }
+    loadedUserRef.current = null;
     setIsAuthenticated(false);
+    setCurrentUserEmail("");
     setTasks([]);
     setChatMessages([]);
     setChatSessions({});
@@ -614,7 +607,24 @@ const handleOnboardingSubmit = (e: React.FormEvent) => {
     }
   };
 
-  const syncTaskToGoogleCalendar = async (taskTitle: string, category: string, date: string, time: string, token: string) => {
+  const clearExpiredCalendarToken = () => {
+    if (currentUserEmail) {
+      localStorage.removeItem(`clutch_google_token_${currentUserEmail}`);
+    }
+    setUserProfile((prev) => ({ ...prev, accessToken: undefined }));
+    setCalendarNeedsReconnect(true);
+    setSaveToast("Google Calendar session expired. Please reconnect your Google account.");
+    setTimeout(() => setSaveToast(null), 5000);
+  };
+
+  const syncTaskToGoogleCalendar = async (
+    taskId: string,
+    taskTitle: string,
+    category: string,
+    date: string,
+    time: string,
+    token: string
+  ) => {
     try {
       const startISO = parseDateTimeToISO(date, time);
       const startDate = new Date(startISO);
@@ -628,30 +638,61 @@ const handleOnboardingSubmit = (e: React.FormEvent) => {
         },
         body: JSON.stringify({
           summary: `Clutch: ${taskTitle}`,
-          description: `Category: ${category}. Automatically synchronized via Clutch AI Workspace.`,
-          start: {
-            dateTime: startISO
-          },
-          end: {
-            dateTime: endISO
-          }
+          description: `Category: ${category}. Synced via Clutch AI.`,
+          start: { dateTime: startISO },
+          end: { dateTime: endISO }
         })
       });
       if (response.ok) {
-        setSaveToast(`Synced "${taskTitle}" to Google Calendar! 🗓️`);
-        setTimeout(() => setSaveToast(null), 4000);
+        const data = await response.json();
+        if (data?.id) {
+          setTasks((prev) =>
+            prev.map((t) => (t.id === taskId ? { ...t, googleEventId: data.id } : t))
+          );
+        }
+        setCalendarNeedsReconnect(false);
+        setSaveToast(`Synced "${taskTitle}" to Google Calendar!`);
+        setTimeout(() => setSaveToast(null), 3500);
+      } else if (response.status === 401 || response.status === 403) {
+        clearExpiredCalendarToken();
       } else {
-        console.warn("Failed to sync to Google Calendar:", await response.text());
+        setSaveToast(`Task saved locally, but Google Calendar sync failed (${response.status}).`);
+        setTimeout(() => setSaveToast(null), 4500);
       }
-    } catch (err) {
-      console.error("Error syncing to Google Calendar:", err);
+    } catch {
+      setSaveToast("Task saved locally, but could not reach Google Calendar.");
+      setTimeout(() => setSaveToast(null), 4500);
+    }
+  };
+
+  const deleteGoogleCalendarEvent = async (eventId: string, token: string) => {
+    try {
+      const response = await fetch(
+        `https://www.googleapis.com/calendar/v3/calendars/primary/events/${encodeURIComponent(eventId)}`,
+        {
+          method: "DELETE",
+          headers: {
+            "Authorization": `Bearer ${token}`,
+          },
+        }
+      );
+      if (response.status === 401 || response.status === 403) {
+        clearExpiredCalendarToken();
+      } else if (!response.ok && response.status !== 404 && response.status !== 410) {
+        setSaveToast("Task deleted locally, but could not remove it from Google Calendar.");
+        setTimeout(() => setSaveToast(null), 4500);
+      }
+    } catch {
+      setSaveToast("Task deleted locally, but could not reach Google Calendar.");
+      setTimeout(() => setSaveToast(null), 4500);
     }
   };
 
   const handleAddNewTask = (title: string, category: "University" | "Coding" | "General", date: string, time: string) => {
     if (!title.trim()) return;
+    const taskId = Date.now().toString();
     const newTask: Task = {
-      id: Date.now().toString(),
+      id: taskId,
       title: title.trim(),
       category: category,
       isCompleted: false,
@@ -661,12 +702,16 @@ const handleOnboardingSubmit = (e: React.FormEvent) => {
     };
     setTasks((prev) => [...prev, newTask]);
     if (userProfile?.accessToken) {
-      syncTaskToGoogleCalendar(title.trim(), category, date, time, userProfile.accessToken);
+      syncTaskToGoogleCalendar(taskId, title.trim(), category, date, time, userProfile.accessToken);
     }
   };
 
   const handleDeleteTask = (id: string) => {
+    const taskToDelete = tasks.find((t) => t.id === id);
     setTasks((prev) => prev.filter((t) => t.id !== id));
+    if (taskToDelete?.googleEventId && userProfile?.accessToken) {
+      deleteGoogleCalendarEvent(taskToDelete.googleEventId, userProfile.accessToken);
+    }
   };
 
   const handleToggleTask = (id: string) => {
@@ -675,7 +720,7 @@ const handleOnboardingSubmit = (e: React.FormEvent) => {
     );
   };
 
-  const handleCreateNewTopic = (initialPrompt?: string) => {
+  const handleCreateNewTopic = () => {
     const newSessionId = `session-${Date.now()}`;
     const sessionIndex = Object.keys(chatSessions).length + 1;
     const topicName = `Topic #${sessionIndex}`;
@@ -697,28 +742,21 @@ const handleOnboardingSubmit = (e: React.FormEvent) => {
     setActiveTopic(topicName);
     setChatMessages(initialSessionMessages);
     setAwaitingDeadlineTask(null);
-
-    // If initial prompt provided, update session title dynamically
-    if (initialPrompt) {
-      const dynamicTitle = formatSessionTitle(initialPrompt);
-      // Update the topic name to use dynamic title
-      const updatedSessions = { ...chatSessions, [newSessionId]: initialSessionMessages };
-      // Note: We store the dynamic title in a ref or map - but since we use activeTopic as string,
-      // we'll handle this by mapping the topic name to include the dynamic title
-    }
   };
+
   const buildCalendarDays = (month: number, year: number) => {
     const days: { dayNumber: number; dateString: string; isToday: boolean }[] = [];
-    const daysInMonth = new Date(year, month + 1, 0).getDate();
-    const firstDayOfMonth = new Date(year, month, 1).getDay();
+    const safeYear = year >= 1900 && year <= 2100 ? year : new Date().getFullYear();
+    const daysInMonth = new Date(safeYear, month + 1, 0).getDate();
+    const firstDayOfMonth = new Date(safeYear, month, 1).getDay();
+    const localTodayStr = formatLocalDate(new Date());
 
     for (let d = 1; d <= daysInMonth; d++) {
-      const dateStr = `${year}-${(month + 1).toString().padStart(2, "0")}-${d.toString().padStart(2, "0")}`;
-      const todayStr = new Date().toISOString().split("T")[0];
+      const dateStr = `${safeYear}-${(month + 1).toString().padStart(2, "0")}-${d.toString().padStart(2, "0")}`;
       days.push({
         dayNumber: d,
         dateString: dateStr,
-        isToday: dateStr === todayStr
+        isToday: dateStr === localTodayStr
       });
     }
 
@@ -754,11 +792,18 @@ const handleSendAIMessage = async (e?: React.FormEvent) => {
     setIsGeneratingAI(true);
 
     try {
-      // 1. Dispatch payload to your updated Vercel Serverless proxy
+      // 1. Dispatch payload to backend /api/chat proxy
+      const clientDate = new Date().toLocaleDateString("en-US", {
+        weekday: "long",
+        year: "numeric",
+        month: "long",
+        day: "numeric"
+      });
       const response = await fetch('/api/chat', {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
+          clientDate,
           contents: [
             {
               role: "user",
@@ -781,31 +826,57 @@ const handleSendAIMessage = async (e?: React.FormEvent) => {
         
         let assistantReply = "Could not parse response cleanly.";
         
-       try {
-    const parsedPayload = JSON.parse(rawTextResponse.trim());
-    assistantReply = parsedPayload.assistantReply || "Done.";
+        if (typeof rawTextResponse === "string" && rawTextResponse.trim()) {
+          try {
+            const parsedPayload = JSON.parse(rawTextResponse.trim());
+            assistantReply = parsedPayload.assistantReply || "Done.";
 
-    // 🔒 ABSOLUTE LOCKOUT: Must have explicit true signal AND a structured target destination string
-    if (parsedPayload.isCalendarTask && parsedPayload.taskTitle && parsedPayload.dateTarget) {
-      
-      const targetHour = parsedPayload.hourSlot !== null ? parsedPayload.hourSlot : 12;
-      const period = targetHour >= 12 ? "PM" : "AM";
-      const displayHour = targetHour % 12 || 12;
-      const formattedTimeStr = `${displayHour.toString().padStart(2, '0')}:00 ${period}`;
+            if (parsedPayload.isCalendarTask && typeof parsedPayload.taskTitle === "string" && parsedPayload.taskTitle.trim()) {
+              const rawDate = typeof parsedPayload.dateTarget === "string" ? parsedPayload.dateTarget.trim() : "";
+              const isValidDateFormat = /^\d{4}-\d{2}-\d{2}$/.test(rawDate);
+              const parsedDate = isValidDateFormat ? parseLocalDate(rawDate) : null;
+              const isRealDate =
+                Boolean(parsedDate) &&
+                !isNaN(parsedDate!.getTime()) &&
+                formatLocalDate(parsedDate!) === rawDate;
 
-      const strictTargetDate = parsedPayload.dateTarget.trim(); // Reads exact YYYY-MM-DD generated string
+              const rawHour = parsedPayload.hourSlot;
+              const targetHour =
+                typeof rawHour === "number" && Number.isInteger(rawHour) && rawHour >= 0 && rawHour <= 23
+                  ? rawHour
+                  : 12;
 
-      // Commits purely under that precise target timestamp node layout index
-      handleAddNewTask(
-        parsedPayload.taskTitle.trim(), 
-        "Coding", 
-        strictTargetDate, 
-        formattedTimeStr
-      );
-    }
-  } catch (jsonParseError) {
-    assistantReply = rawTextResponse || assistantReply;
-  }
+              const rawMinute = parsedPayload.minuteSlot;
+              const targetMinute =
+                typeof rawMinute === "number" && Number.isInteger(rawMinute) && rawMinute >= 0 && rawMinute <= 59
+                  ? rawMinute
+                  : 0;
+
+              const validCategory = (
+                ["University", "Coding", "General"].includes(parsedPayload.category)
+                  ? parsedPayload.category
+                  : "General"
+              ) as "University" | "Coding" | "General";
+
+              if (isRealDate) {
+                const period = targetHour >= 12 ? "PM" : "AM";
+                const displayHour = targetHour % 12 || 12;
+                const formattedTimeStr = `${displayHour.toString().padStart(2, "0")}:${targetMinute
+                  .toString()
+                  .padStart(2, "0")} ${period}`;
+
+                handleAddNewTask(
+                  parsedPayload.taskTitle.trim(),
+                  validCategory,
+                  rawDate,
+                  formattedTimeStr
+                );
+              }
+            }
+          } catch {
+            assistantReply = rawTextResponse;
+          }
+        }
 
         const finalSessionHistory = [
           ...updatedSessionHistory,
@@ -851,7 +922,7 @@ const handleSendAIMessage = async (e?: React.FormEvent) => {
     setTimeout(() => setSaveToast(null), 3000);
   };
 
-  const todayStr = new Date().toISOString().split("T")[0];
+  const todayStr = formatLocalDate(new Date());
   const todayTasks = tasks.filter((t) => t.dueDate === todayStr);
   const completedTodayCount = todayTasks.filter((t) => t.isCompleted).length;
   const completionRate = todayTasks.length > 0 ? Math.round((completedTodayCount / todayTasks.length) * 100) : 0;
@@ -1236,7 +1307,7 @@ const handleSendAIMessage = async (e?: React.FormEvent) => {
   }
 
   return (
-    <div className="min-h-screen bg-slate-900 text-zinc-200 font-sans flex antialiased w-full text-xs overflow-hidden h-screen">
+    <div className="min-h-dvh bg-slate-900 text-zinc-200 font-sans flex antialiased w-full text-xs overflow-hidden h-dvh">
       <div className="hidden md:flex flex-col w-64 bg-slate-800 border-r border-slate-700 p-5 shrink-0 justify-between">
         <div className="space-y-8">
           <div className="flex items-center gap-3 px-2 pt-2">
@@ -1300,35 +1371,27 @@ const handleSendAIMessage = async (e?: React.FormEvent) => {
             <div className="flex items-center justify-between px-2">
               <span className="text-[10px] font-mono text-slate-500 uppercase tracking-wider">Chat Topics</span>
               <button
-               onClick={() => {
-  const newSessionId = `session-${Date.now()}`;
-  setChatSessions(prev => ({ ...prev, [newSessionId]: [] }));
-  setActiveSessionId(newSessionId);
-}}
+                onClick={handleCreateNewTopic}
                 className="text-blue-400 hover:text-blue-300 hover:bg-blue-500/10 p-1 rounded transition"
                 title="Create new topic"
               >
                 <PlusCircle className="w-4 h-4" />
               </button>
             </div>
-            <div className="space-y-1 max-h-[120px] overflow-y-auto custom-scrollbar">
+            <div className="space-y-1 max-h-[140px] overflow-y-auto custom-scrollbar">
 
             {Object.keys(chatSessions).map((sessionId, index) => {
   const sessionMessages = chatSessions[sessionId];
   const topicName = `Topic #${index + 1}`;
 
-  // Feature 3: Dynamic sidebar chat title - use first 4-5 words from first user message if available
-  const dynamicTitle = sessionMessages.length > 1
-    ? formatSessionTitle(sessionMessages.find(m => m.isUser)?.content || "")
-    : null;
-  const displayTitle = dynamicTitle || topicName;
-
-  const isActive = activeTopic === topicName;
+  const firstUserMsg = sessionMessages.find(m => m.isUser)?.content;
+  const displayTitle = firstUserMsg ? formatSessionTitle(firstUserMsg) : topicName;
+  const isActive = activeSessionId === sessionId;
   return (
     <button
       key={sessionId}
       onClick={() => {
-        setActiveTopic(topicName);
+        setActiveSessionId(sessionId);
       }}
       className={`w-full flex items-center justify-between gap-2 px-3 py-2 rounded-lg text-left transition text-xs font-mono group ${
         isActive
@@ -1341,23 +1404,24 @@ const handleSendAIMessage = async (e?: React.FormEvent) => {
         <span className="truncate flex-1">{displayTitle}</span>
       </div>
 
-      {/* 🛠️ THE EXACT FIX: Remove the length > 1 check, add custom click handling & show on group hover */}
-      <span
-        onClick={(e) => {
-          e.stopPropagation(); // Prevents clicking the tab select action
-          const updatedSessions = { ...chatSessions };
-          if (Object.keys(updatedSessions).length > 1) {
+      {Object.keys(chatSessions).length > 1 && (
+        <span
+          onClick={(e) => {
+            e.stopPropagation();
+            const updatedSessions = { ...chatSessions };
             delete updatedSessions[sessionId];
             setChatSessions(updatedSessions);
-            setActiveSessionId(Object.keys(updatedSessions)[0]);
-            setActiveTopic("Topic #1");
-          }
-        }}
-        className="text-zinc-500 hover:text-red-400 p-1 rounded opacity-0 group-hover:opacity-100 transition-opacity cursor-pointer shrink-0"
-        title="Delete this topic"
-      >
-        <Trash2 className="w-3.5 h-3.5" />
-      </span>
+            if (activeSessionId === sessionId) {
+              const nextId = Object.keys(updatedSessions)[0];
+              setActiveSessionId(nextId);
+            }
+          }}
+          className="text-zinc-500 hover:text-red-400 p-1 rounded opacity-0 group-hover:opacity-100 transition-opacity cursor-pointer shrink-0"
+          title="Delete this topic"
+        >
+          <Trash2 className="w-3.5 h-3.5" />
+        </span>
+      )}
     </button>
   );
 })}
@@ -1386,26 +1450,51 @@ const handleSendAIMessage = async (e?: React.FormEvent) => {
         </div>
       </div>
 
-      <div className="flex-1 flex flex-col h-screen overflow-hidden relative">
+      <div className="flex-1 flex flex-col h-dvh overflow-hidden relative">
         <div className="px-5 py-4 bg-slate-800 border-b border-slate-700 flex items-center justify-between shadow-sm shrink-0">
-          <div>
+          <div className="min-w-0">
             <h3 className="font-mono font-bold text-sm tracking-widest text-white uppercase flex items-center gap-2">
               <span className="text-blue-400">✦</span>
               <span>{activeTab === "home" ? "Goals Deck" : activeTab === "ai" ? "AI Terminal" : activeTab === "calendar" ? "Chronos Calendar" : "User Profile"}</span>
             </h3>
-            <span className="text-[10px] font-mono text-slate-500 block uppercase tracking-wider leading-none mt-1">
+            <span className="text-[10px] font-mono text-slate-500 block uppercase tracking-wider leading-none mt-1 truncate">
               {userProfile.email} {userProfile.aiTone ? `• ${userProfile.aiTone}` : ""}
             </span>
           </div>
 
-          <button
-            onClick={handleSignOut}
-            className="md:hidden p-2 rounded bg-slate-800 border border-slate-700 text-zinc-400 hover:text-red-400 hover:border-slate-600 transition"
-            title="Log out"
-          >
-            <LogOut className="w-4 h-4" />
-          </button>
+          <div className="flex items-center gap-2 shrink-0">
+            {!isStandaloneApp && (
+              <button
+                onClick={handleInstallMobileApp}
+                className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-blue-600/20 border border-blue-500/40 text-blue-300 hover:bg-blue-600/30 transition font-mono text-[10px] uppercase tracking-wider font-bold"
+                title="Install Clutch AI as a mobile app"
+              >
+                <Download className="w-3.5 h-3.5" />
+                <span className="hidden sm:inline">Get App</span>
+                <span className="sm:hidden">App</span>
+              </button>
+            )}
+            <button
+              onClick={handleSignOut}
+              className="md:hidden p-2 rounded bg-slate-800 border border-slate-700 text-zinc-400 hover:text-red-400 hover:border-slate-600 transition"
+              title="Log out"
+            >
+              <LogOut className="w-4 h-4" />
+            </button>
+          </div>
         </div>
+
+        {calendarNeedsReconnect && (
+          <div className="mx-5 mt-3 bg-amber-950/60 border border-amber-500/40 px-4 py-2.5 rounded-xl text-xs text-amber-200 flex items-center justify-between gap-3 shrink-0 z-40">
+            <span>Google Calendar access expired or disconnected.</span>
+            <button
+              onClick={handleReconnectCalendar}
+              className="px-3 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold uppercase tracking-wider text-[11px] shrink-0 transition"
+            >
+              Reconnect
+            </button>
+          </div>
+        )}
 
         {saveToast && (
           <div className="mx-5 mt-4 bg-gradient-to-r from-slate-800 to-slate-700 backdrop-blur-sm border border-blue-500/30 px-5 py-3 rounded-2xl text-xs text-blue-300 text-center shadow-lg shadow-blue-500/10 animate-pulse flex items-center justify-center gap-2 shrink-0 z-50">
@@ -1462,7 +1551,7 @@ const handleSendAIMessage = async (e?: React.FormEvent) => {
                 })}
               </div>
 
-              <div className="flex-1 space-y-3 pb-16 overflow-y-auto max-h-[300px] custom-scrollbar">
+              <div className="space-y-3 pb-20">
                 {filteredTasksList.length === 0 ? (
                   <div className="py-12 text-center border border-dashed border-slate-700 rounded-2xl bg-slate-800/20 text-zinc-500">
                     <ListTodo className="w-10 h-10 mx-auto mb-3 text-slate-600" />
@@ -1609,12 +1698,14 @@ const handleSendAIMessage = async (e?: React.FormEvent) => {
                       </div>
 
                       <button
+                        disabled={!homeTaskTitle.trim()}
                         onClick={() => {
+                          if (!homeTaskTitle.trim()) return;
                           handleAddNewTask(homeTaskTitle, homeTaskCategory, todayStr, homeTaskTime);
                           setHomeTaskTitle("");
                           setIsHomeAddOpen(false);
                         }}
-                        className="w-full bg-gradient-to-br from-blue-600 to-indigo-600 hover:from-blue-500 hover:to-indigo-500 text-white font-bold py-3.5 rounded-xl text-sm transition shadow-lg shadow-blue-600/20 hover:shadow-xl hover:shadow-blue-600/30 font-mono uppercase tracking-wider"
+                        className="w-full bg-gradient-to-br from-blue-600 to-indigo-600 hover:from-blue-500 hover:to-indigo-500 disabled:opacity-50 disabled:cursor-not-allowed text-white font-bold py-3.5 rounded-xl text-sm transition shadow-lg shadow-blue-600/20 hover:shadow-xl hover:shadow-blue-600/30 font-mono uppercase tracking-wider"
                       >
                         Create Today's Goal
                       </button>
@@ -1634,21 +1725,40 @@ const handleSendAIMessage = async (e?: React.FormEvent) => {
                 </div>
               )}
 
-              <div className="flex items-center justify-between px-1">
-                <span className="text-[10px] font-mono text-slate-500 uppercase tracking-wider">
+              <div className="flex items-center justify-between px-1 gap-2">
+                <span className="text-[10px] font-mono text-slate-500 uppercase tracking-wider truncate">
                   Session: {activeTopic}
                 </span>
                 <button
-                 onClick={() => {
-  const newSessionId = `session-${Date.now()}`;
-  setChatSessions(prev => ({ ...prev, [newSessionId]: [] }));
-  setActiveSessionId(newSessionId);
-}}
-                  className="flex items-center gap-1.5 px-3 py-1.5 bg-slate-800 hover:bg-slate-700 border border-slate-700 hover:border-slate-600 rounded-lg text-xs font-mono text-blue-400 transition"
+                  onClick={handleCreateNewTopic}
+                  className="flex items-center gap-1.5 px-3 py-1.5 bg-slate-800 hover:bg-slate-700 border border-slate-700 hover:border-slate-600 rounded-lg text-xs font-mono text-blue-400 transition shrink-0"
                 >
                   <PlusCircle className="w-3.5 h-3.5" />
-                  <span>New Topic / Clear Thread</span>
+                  <span>New Topic</span>
                 </button>
+              </div>
+
+              {/* Mobile Chat Topics Switcher */}
+              <div className="md:hidden flex gap-2 overflow-x-auto pb-1 scrollbar-hide shrink-0">
+                {Object.keys(chatSessions).map((sessionId, index) => {
+                  const msgs = chatSessions[sessionId];
+                  const firstUserMsg = msgs.find(m => m.isUser)?.content;
+                  const label = firstUserMsg ? formatSessionTitle(firstUserMsg) : `Topic #${index + 1}`;
+                  const isActive = activeSessionId === sessionId;
+                  return (
+                    <button
+                      key={sessionId}
+                      onClick={() => setActiveSessionId(sessionId)}
+                      className={`px-3 py-1.5 rounded-full text-[11px] font-mono shrink-0 border transition max-w-[160px] truncate ${
+                        isActive
+                          ? "bg-blue-600/20 border-blue-500/40 text-blue-300 font-bold"
+                          : "bg-slate-800 border-slate-700 text-zinc-400"
+                      }`}
+                    >
+                      {label}
+                    </button>
+                  );
+                })}
               </div>
 
               <div className="flex-1 bg-gradient-to-br from-slate-800 to-slate-750 border border-slate-600 rounded-2xl p-4 flex flex-col overflow-hidden shadow-lg shadow-slate-900/50">
@@ -1678,9 +1788,9 @@ const handleSendAIMessage = async (e?: React.FormEvent) => {
                             ul: ({node, ...props}) => <ul className="list-disc pl-4 mb-2.5 space-y-1 text-sm text-zinc-200" {...props} />,
                             ol: ({node, ...props}) => <ol className="list-decimal pl-4 mb-2.5 space-y-1 text-sm text-zinc-200" {...props} />,
                             li: ({node, ...props}) => <li className="text-sm text-zinc-200" {...props} />,
-                            code: ({node, inline, className, children, ...props}: any) => {
-                              const match = /language-(\w+)/.exec(className || '');
-                              return !inline ? (
+                            code: ({node, className, children, ...props}: any) => {
+                              const isBlock = Boolean(className?.includes("language-")) || String(children).includes("\n");
+                              return isBlock ? (
                                 <pre className="bg-slate-900 border border-slate-600 rounded-lg p-3 my-3 overflow-x-auto font-mono text-xs text-blue-300 shadow-inner">
                                   <code className={className} {...props}>
                                     {children}
@@ -1780,8 +1890,18 @@ const handleSendAIMessage = async (e?: React.FormEvent) => {
                   </select>
                   <input
                     type="number"
+                    min={1900}
+                    max={2100}
                     value={calendarYear}
-                    onChange={(e) => setCalendarYear(Number(e.target.value))}
+                    onChange={(e) => {
+                      const val = parseInt(e.target.value, 10);
+                      if (!isNaN(val)) setCalendarYear(val);
+                    }}
+                    onBlur={() => {
+                      if (calendarYear < 1900 || calendarYear > 2100) {
+                        setCalendarYear(new Date().getFullYear());
+                      }
+                    }}
                     className="bg-transparent text-white font-mono text-sm focus:outline-none w-20 border-b border-slate-600 hover:border-slate-500 transition cursor-pointer hover:text-blue-400"
                   />
                 </div>
@@ -1857,11 +1977,10 @@ const handleSendAIMessage = async (e?: React.FormEvent) => {
                 })()}
               </div>
 
-              {/* Feature 2: Calendar double scroll fix - change overflow-y from scroll to auto */}
-              <div className="flex-1 bg-gradient-to-br from-slate-800/50 to-slate-750/50 border border-slate-700 rounded-2xl p-5 flex flex-col overflow-hidden shadow-lg shadow-slate-900/50">
+              <div className="flex-1 bg-gradient-to-br from-slate-800/50 to-slate-750/50 border border-slate-700 rounded-2xl p-5 flex flex-col overflow-y-auto max-h-[360px] custom-scrollbar shadow-lg shadow-slate-900/50">
                 <div className="flex justify-between items-center border-b border-slate-700 pb-3 mb-3 shrink-0">
                   <h4 className="font-mono text-xs uppercase tracking-wider text-blue-400 font-bold">
-                    Agenda • {new Date(selectedCalDate).toLocaleDateString("en-US", { month: "short", day: "numeric" })}
+                    Agenda • {parseLocalDate(selectedCalDate).toLocaleDateString("en-US", { month: "short", day: "numeric" })}
                   </h4>
                   <button
                     onClick={() => setIsTimelineAddOpen(true)}
@@ -1874,19 +1993,28 @@ const handleSendAIMessage = async (e?: React.FormEvent) => {
 {tasks.filter(t => t.dueDate === selectedCalDate).length > 0 ? (
   tasks
     .filter(t => t.dueDate === selectedCalDate)
-    .sort((a, b) => (a.dueTime || "").localeCompare(b.dueTime || ""))
+    .sort((a, b) => parseTimeToMinutes(a.dueTime) - parseTimeToMinutes(b.dueTime))
     .map(t => (
-      <div key={t.id} className="flex items-center justify-between p-3 bg-slate-900/60 border border-slate-800 rounded-xl mb-2">
-        <div className="flex items-center gap-4">
+      <div key={t.id} className={`flex items-center justify-between p-3 bg-slate-900/60 border border-slate-800 rounded-xl mb-2 transition ${t.isCompleted ? "opacity-60" : ""}`}>
+        <div className="flex items-center gap-3 min-w-0">
+          <button
+            onClick={() => handleToggleTask(t.id)}
+            className={`w-4 h-4 rounded border flex items-center justify-center shrink-0 transition ${
+              t.isCompleted ? "bg-blue-600 border-blue-600" : "border-slate-600 hover:border-blue-500"
+            }`}
+            title="Toggle completion"
+          >
+            {t.isCompleted && <Check className="w-2.5 h-2.5 text-white stroke-[4]" />}
+          </button>
           {t.dueTime && (
-            <span className="text-xs font-mono text-blue-400 font-semibold bg-blue-500/10 px-2 py-1 rounded uppercase">
+            <span className="text-xs font-mono text-blue-400 font-semibold bg-blue-500/10 px-2 py-1 rounded uppercase shrink-0">
               {t.dueTime}
             </span>
           )}
-          <span className="text-sm text-white font-medium">{t.title}</span>
+          <span className={`text-sm font-medium truncate ${t.isCompleted ? "line-through text-zinc-500" : "text-white"}`}>{t.title}</span>
         </div>
         
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-2 shrink-0">
           <span className={`text-[10px] px-2 py-0.5 rounded font-mono ${
             t.category === "Coding" ? "bg-teal-950/20 border border-teal-900/50 text-teal-300" :
             t.category === "University" ? "bg-amber-950/20 border border-amber-900/50 text-amber-300" :
@@ -1980,12 +2108,14 @@ const handleSendAIMessage = async (e?: React.FormEvent) => {
                       </div>
 
                       <button
+                        disabled={!timetableTaskName.trim()}
                         onClick={() => {
+                          if (!timetableTaskName.trim()) return;
                           handleAddNewTask(timetableTaskName, timetableTaskCategory, selectedCalDate, timetableTaskTime);
                           setTimetableTaskName("");
                           setIsTimelineAddOpen(false);
                         }}
-                        className="w-full bg-gradient-to-br from-blue-600 to-indigo-600 hover:from-blue-500 hover:to-indigo-500 text-white font-bold py-3.5 rounded-xl text-sm transition shadow-lg shadow-blue-600/20 font-mono uppercase tracking-wider"
+                        className="w-full bg-gradient-to-br from-blue-600 to-indigo-600 hover:from-blue-500 hover:to-indigo-500 disabled:opacity-50 disabled:cursor-not-allowed text-white font-bold py-3.5 rounded-xl text-sm transition shadow-lg shadow-blue-600/20 font-mono uppercase tracking-wider"
                       >
                         Schedule Manual Task
                       </button>
@@ -2136,12 +2266,36 @@ const handleSendAIMessage = async (e?: React.FormEvent) => {
                   Update Profile Settings
                 </button>
               </form>
+
+              <div className="bg-slate-800/60 border border-slate-700 rounded-2xl p-5 flex items-center justify-between gap-4">
+                <div className="text-left">
+                  <h4 className="text-white font-bold text-sm flex items-center gap-2">
+                    <Smartphone className="w-4 h-4 text-blue-400" />
+                    <span>Clutch AI Mobile App</span>
+                  </h4>
+                  <p className="text-xs text-slate-400 mt-1">
+                    {isStandaloneApp
+                      ? "Running as an installed standalone mobile app."
+                      : "Install Clutch AI on your Android, iOS, or desktop home screen for offline access."}
+                  </p>
+                </div>
+                {!isStandaloneApp && (
+                  <button
+                    type="button"
+                    onClick={handleInstallMobileApp}
+                    className="shrink-0 bg-blue-600 hover:bg-blue-500 text-white font-mono uppercase text-xs font-bold px-4 py-2.5 rounded-xl transition shadow-lg shadow-blue-600/20 flex items-center gap-2"
+                  >
+                    <Download className="w-4 h-4" />
+                    <span>Install</span>
+                  </button>
+                )}
+              </div>
             </div>
           )}
 
         </div>
 
-        <div className="md:hidden bg-slate-800 border-t border-slate-700 px-3 py-3.5 flex justify-around items-center z-40 select-none shrink-0">
+        <div className="md:hidden bg-slate-800 border-t border-slate-700 px-3 pt-3 pb-[calc(0.75rem+env(safe-area-inset-bottom))] flex justify-around items-center z-40 select-none shrink-0">
           <button
             onClick={() => setActiveTab("home")}
             className={`flex flex-col items-center gap-1 transition-colors duration-150 ${
@@ -2180,6 +2334,39 @@ const handleSendAIMessage = async (e?: React.FormEvent) => {
           </button>
         </div>
       </div>
+
+      {showInstallModal && (
+        <div className="fixed inset-0 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4 z-50">
+          <div className="bg-slate-800 border border-slate-600 w-full max-w-md rounded-2xl p-6 text-left shadow-2xl relative space-y-4">
+            <button
+              onClick={() => setShowInstallModal(false)}
+              className="absolute top-4 right-4 text-zinc-400 hover:text-white hover:bg-slate-700 p-2 rounded-lg transition"
+            >
+              <X className="w-5 h-5" />
+            </button>
+            <div className="flex items-center gap-3">
+              <div className="w-10 h-10 rounded-xl bg-gradient-to-br from-blue-600 to-indigo-600 flex items-center justify-center text-white font-bold text-lg">
+                C
+              </div>
+              <div>
+                <h4 className="text-white font-bold text-base">Install Clutch AI Mobile App</h4>
+                <p className="text-xs text-slate-400">Offline-ready standalone app</p>
+              </div>
+            </div>
+            <div className="space-y-3 text-xs text-zinc-300 bg-slate-900/60 border border-slate-700 rounded-xl p-4 leading-relaxed">
+              <p><strong className="text-blue-400">Android (Chrome / Edge):</strong> Tap the browser menu (⋮) and choose <strong>"Install app"</strong> or <strong>"Add to Home screen"</strong>.</p>
+              <p><strong className="text-blue-400">iPhone / iPad (Safari):</strong> Tap the <strong>Share</strong> icon (□↑) at the bottom bar and select <strong>"Add to Home Screen"</strong>.</p>
+              <p><strong className="text-blue-400">Desktop (Chrome / Edge):</strong> Click the install icon in the address bar.</p>
+            </div>
+            <button
+              onClick={() => setShowInstallModal(false)}
+              className="w-full bg-blue-600 hover:bg-blue-500 text-white font-bold py-3 rounded-xl text-xs font-mono uppercase tracking-wider transition"
+            >
+              Got It
+            </button>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
