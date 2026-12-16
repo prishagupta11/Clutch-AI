@@ -84,6 +84,19 @@ Do not wrap your output in markdown code fences. Return raw valid JSON only.`,
         systemInstruction,
         generationConfig: {
           responseMimeType: "application/json",
+          responseSchema: {
+            type: "OBJECT",
+            properties: {
+              isCalendarTask: { type: "BOOLEAN" },
+              taskTitle: { type: "STRING" },
+              category: { type: "STRING", enum: ["University", "Coding", "General"] },
+              dateTarget: { type: "STRING" },
+              hourSlot: { type: "INTEGER", nullable: true },
+              minuteSlot: { type: "INTEGER", nullable: true },
+              assistantReply: { type: "STRING" },
+            },
+            required: ["isCalendarTask", "taskTitle", "category", "dateTarget", "assistantReply"],
+          },
         },
       }),
     }
